@@ -6,7 +6,7 @@ the editor and without changing anything. For every Blueprint (also Blueprint st
 folders you name it reports:
   - the parent class, the size (variables, functions, bytecode statements, graph nodes) and what depends on it;
   - the constructs on the plugin's list of what stays hand work that it contains, in two groups: hand work (timelines,
-    custom macros, Anim Blueprint property access, Widget/Anim/Level Blueprints reparented in the editor) and what the
+    custom macros, Anim Blueprint property access, Level Blueprints reparented in the editor) and what the
     tools handle and check in the dry run (interfaces, event dispatchers, widget property bindings, replication, casts,
     soft references, State Trees);
   - a bottom-up port order: a Blueprint comes after the Blueprints it needs (cycles are named, not hidden).
@@ -22,7 +22,8 @@ Usage:
     python port_readiness.py Content/Characters Content/UI [options]
 Options (each can also be a key in a small JSON file given with --settings; the command line wins):
     --dump PATH          BlueprintDump.dll (run with dotnet) or an executable; default: BlueprintDump/BlueprintDump.dll next to this script
-    --engine VERSION     engine version that saved the assets: 5.6, 5.7 or 5.8 (default 5.8)
+    --engine VERSION     engine version that saved the assets: 5.6 to 5.9 (default: BLUEPRINTDUMP_ENGINE, else the
+                         project's EngineAssociation, else 5.9)
     --content-root PATH  the project's Content folder (default: the nearest folder called Content above the scanned one)
     --mount PATH         the package path the Content root is mounted at (default /Game; a plugin uses /PluginName)
     --out FOLDER         where PortReadiness.md and PortReadiness.json go (default Saved/PortReadiness, made if missing)
@@ -36,6 +37,7 @@ strings or values typed into pins, and the State Tree and Anim Blueprint checks 
 import argparse
 import datetime
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -50,7 +52,7 @@ REPORT_FOOTER = 'This report was made by the free BlueprintPortKit Readiness Sca
 DEFAULTS = {
     "folders": [],
     "dump": str(KIT_DUMP),
-    "engine": "5.8",
+    "engine": None,          # None: default_engine() finds it
     "content_root": None,
     "mount": "/Game",
     "out": "Saved/PortReadiness",
@@ -59,7 +61,9 @@ DEFAULTS = {
     "workers": 4,
 }
 FILES_PER_CALL = 25      # files given to one BlueprintDump call (it takes several paths; starting it costs about 0.3 s)
-DUMP_TIMEOUT = 600       # seconds for one BlueprintDump call
+DUMP_TIMEOUT = 60        # seconds for one BlueprintDump call with a group of files
+FILE_TIMEOUT = 20        # seconds for one file, when its group ran out of time and is read one file at a time
+DEFAULT_ENGINE = "5.9"   # the engine version used when nothing else says
 
 # The constructs the scan reports, one row each: key -> (label, what it means for a port). Edit the text here when a kit tool
 # starts to cover a construct; nothing else in this file names a tool. Two groups (developer's decision, 2026-10-28):
@@ -75,7 +79,7 @@ CONSTRUCTS = {
     "casts": ("Casts", "they keep working while the Blueprint they cast to stays (the usual port: the Blueprint becomes a thin child of the C++ class); only a cast to a Blueprint you delete or replace with a C++ class is hand work"),
     "soft_references": ("Soft references", "they keep working while the asset they point at stays; only one to a Blueprint you delete or replace with a C++ class is hand work"),
     "anim_blueprint": ("Anim Blueprint", "Property Access nodes cannot be edited: the delete tools only warn"),
-    "reparent_by_hand": ("Reparent by hand", "`reparent_blueprint` refuses Widget, Animation and Level Blueprints: reparent them in the editor (File > Reparent Blueprint)"),
+    "reparent_by_hand": ("Reparent by hand", "`reparent_blueprint` refuses Level Blueprints: reparent them in the editor (File > Reparent Blueprint)"),
     "state_tree": ("State Tree", "`rebind_state_tree_property` and `remove_state_tree_binding` handle plain property bindings; output, task completion and property function bindings are hand work (the scan cannot tell them apart)"),
 }
 HAND_WORK = {"timelines", "macros", "anim_blueprint", "reparent_by_hand"}
@@ -94,7 +98,7 @@ NATIVE_KINDS = {"Interface": "Blueprint Interface", "AnimInstance": "Anim Bluepr
                 "UserWidget": "Widget Blueprint", "BlueprintFunctionLibrary": "Function library",
                 "LevelScriptActor": "Level Blueprint"}
 # The kinds `reparent_blueprint` refuses (it answers "use the editor's Reparent menu"): the scan lists their reparent as hand work.
-REPARENT_BY_HAND_KINDS = ("Widget Blueprint", "Anim Blueprint", "Level Blueprint")
+REPARENT_BY_HAND_KINDS = ("Level Blueprint",)
 DELEGATE_NODES = {"K2Node_AddDelegate": "bind", "K2Node_AssignDelegate": "assign", "K2Node_CallDelegate": "call",
                   "K2Node_RemoveDelegate": "unbind", "K2Node_ClearDelegate": "clear"}
 RPC_FLAGS = {"FUNC_NetServer": "Server RPC", "FUNC_NetClient": "Client RPC", "FUNC_NetMulticast": "Multicast RPC"}
@@ -120,7 +124,7 @@ def parse_arguments(argv):
     parser.add_argument("folders", nargs="*", help="Content folder(s) to scan")
     parser.add_argument("--settings", help="JSON file with any of the options below as keys")
     parser.add_argument("--dump", help="BlueprintDump.dll or executable")
-    parser.add_argument("--engine", help="engine version that saved the assets (5.6, 5.7, 5.8)")
+    parser.add_argument("--engine", help="engine version that saved the assets (5.6 to 5.9)")
     parser.add_argument("--content-root", dest="content_root", help="the project's Content folder")
     parser.add_argument("--mount", help="package path of the Content root (default /Game)")
     parser.add_argument("--out", help="output folder")
@@ -147,7 +151,27 @@ def merge_settings(args):
             settings[key] = value
     if not settings["folders"]:
         raise ToolError("name at least one Content folder to scan, e.g.  python port_readiness.py Content/Characters")
+    settings["engine"] = settings["engine"] or default_engine(find_content_root(settings))
     return settings
+
+
+def default_engine(content_root):
+    """The engine version that saved the assets, when nothing else says (the same rule as value_diff.py): BLUEPRINTDUMP_ENGINE,
+    else the EngineAssociation of the nearest .uproject at or above the Content root when it is a version like "5.7" (a
+    source build has a GUID or a name there), else DEFAULT_ENGINE."""
+    from_environment = os.environ.get("BLUEPRINTDUMP_ENGINE")
+    if from_environment:
+        return from_environment
+    for folder in (content_root, *content_root.parents):
+        uprojects = sorted(folder.glob("*.uproject"))
+        if not uprojects:
+            continue
+        try:
+            association = str(json.loads(uprojects[0].read_text(encoding="utf-8-sig")).get("EngineAssociation", ""))
+        except (OSError, ValueError):
+            break
+        return association if re.fullmatch(r"5\.\d+", association) else DEFAULT_ENGINE
+    return DEFAULT_ENGINE
 
 
 def find_content_root(settings):
@@ -174,6 +198,11 @@ def package_path(path, root, mount):
     return mount.rstrip("/") + "/" + relative.as_posix()
 
 
+# "BP_Hero_2": the engine saves such a name as "BP_Hero" plus a number (never with a leading zero). Its class is saved as a whole.
+NUMBERED_NAME = re.compile(r"(.+)_(?:0|[1-9][0-9]*)")
+CLASS_NAME = re.compile(rb"\b[A-Za-z0-9_+\-]+_C\b")
+
+
 def package_key(path, root, mount):
     """The package path in lower case, used to match and to key dictionaries: Windows file names and the saved names
     can differ in case, and Unreal compares package names without case."""
@@ -187,8 +216,32 @@ def package_regex(mount):
 
 
 def referenced_packages(data, regex):
-    """The package paths in a run of bytes, in lower case."""
-    return {found.decode("ascii").lower() for found in regex.findall(data)}
+    """The package paths in a run of bytes, and the names of Blueprint classes (see used_packages), in lower case."""
+    return {found.decode("ascii").lower() for found in regex.findall(data)} | {
+        found.decode("ascii").lower() for found in CLASS_NAME.findall(data)}
+
+
+def class_name(package):
+    """The name of a Blueprint's class, as a file that uses it holds it: "/game/bp_hero_2" gives "bp_hero_2_c"."""
+    return package.rsplit("/", 1)[1] + "_c"
+
+
+def used_packages(packages, entries):
+    """Which of the `entries` a file uses, given what referenced_packages found in it. A saved file stores the path of BP_Hero_2 as
+    ".../BP_Hero" plus a number, so the path alone can't say which of the two is meant. The class name BP_Hero_2_C is stored
+    in full, and decides; a struct or enum has no such name, so there the path without the number counts."""
+    used = packages & set(entries)
+    for key, entry in entries.items():
+        numbered = NUMBERED_NAME.fullmatch(key)
+        if numbered and numbered.group(1) in packages:
+            plain = numbered.group(1)
+            if class_name(key) in packages:
+                used.add(key)
+                if class_name(plain) not in packages:
+                    used.discard(plain)     # the path meant BP_Hero_2 only
+            elif entry["kind"] in ("Struct", "Enum"):
+                used.add(key)
+    return used
 
 
 def header_markers(data):
@@ -216,9 +269,9 @@ def make_runner(dump, engine):
         raise ToolError("dotnet was not found: install the free .NET 9 runtime from Microsoft")
     start = ["dotnet", str(dump_path)] if dump_path.suffix.lower() == ".dll" else [str(dump_path)]
 
-    def run(mode, paths):
+    def run(mode, paths, timeout=DUMP_TIMEOUT):
         command = [*start, "--engine", engine, mode, *[str(p) for p in paths]]
-        done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=DUMP_TIMEOUT)
+        done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         if done.returncode != 0:                # BlueprintDump exits with 1 for a bad --engine: no file would read, so stop with its message
             raise ToolError(f"BlueprintDump exited with {done.returncode}: {done.stderr.strip()[:300]}")
         return done.stdout
@@ -232,11 +285,30 @@ def split_sections(text):
 
 
 def dump_chunk(runner, mode, chunk):
-    """One BlueprintDump call: ({path: text}, {path: reason}). A file that fails is reported, never dropped silently."""
+    """One BlueprintDump call: ({path: text}, {path: reason}). A file that fails is reported, never dropped silently.
+    When the call runs out of time, the files are read one at a time, so one file that never loads costs only itself."""
     try:
-        sections = split_sections(runner(mode, chunk))
+        return sort_sections(runner(mode, chunk), chunk)
+    except subprocess.TimeoutExpired:
+        pass
     except (OSError, subprocess.SubprocessError) as problem:
         return {}, {path: f"BlueprintDump failed: {problem}" for path in chunk}
+    texts, failed = {}, {}
+    for path in chunk:
+        try:
+            one_texts, one_failed = sort_sections(runner(mode, [path], timeout=FILE_TIMEOUT), [path])
+        except subprocess.TimeoutExpired:
+            one_texts, one_failed = {}, {path: f"unreadable: BlueprintDump did not finish within {FILE_TIMEOUT} s"}
+        except (OSError, subprocess.SubprocessError) as problem:
+            one_texts, one_failed = {}, {path: f"BlueprintDump failed: {problem}"}
+        texts.update(one_texts)
+        failed.update(one_failed)
+    return texts, failed
+
+
+def sort_sections(output, chunk):
+    """BlueprintDump's output for the files of one call, sorted into ({path: text}, {path: reason})."""
+    sections = split_sections(output)
     texts, failed = {}, {}
     for path in chunk:
         text = sections.get(str(path))
@@ -612,12 +684,11 @@ def scan(settings, runner, today=None):
         failed.update({p: f"graph nodes not read: {reason}" for p, reason in export_failed.items()})
 
         # Second pass: the files outside the scanned folders (levels, placed actors, other assets) can use a Blueprint too.
-        wanted = set(entries)
-        hits = {f: (m, p & wanted) for f, (m, p) in first_pass.items() if p & wanted}
+        hits = {f: (m, used_packages(p, entries)) for f, (m, p) in first_pass.items()}
         rest = [f for f in all_files if f not in first_pass]
         for f, (markers, packages) in zip(rest, pool.map(lambda f: scan_header(f, cap, regex), rest)):
-            if packages & wanted:
-                hits[f] = (markers, packages & wanted)
+            hits[f] = (markers, used_packages(packages, entries))
+        hits = {f: (markers, used) for f, (markers, used) in hits.items() if used}
     deps = attach_references(entries, hits, root, settings["mount"])
     add_reference_constructs(entries)
     waves, cycles = apply_order(entries, deps)
@@ -659,11 +730,18 @@ def constructs_text(entry, keys):
 def portable_lines(report, cap=40):
     """The Blueprints (not structs or enums) with no hand-work construct, in port order: what the kit's tools can move without your help
     (the constructs they handle are checked in the dry run). At most `cap` names; the JSON file has every entry."""
-    names = [e["name"] for e in report["blueprints"] if not hand_work_keys(e) and e["kind"] not in ("Struct", "Enum")]
-    if not names:
+    portable = [e for e in report["blueprints"] if not hand_work_keys(e) and e["kind"] not in ("Struct", "Enum")]
+    if not portable:
         return ["None of the Blueprints is free of hand work: every one has at least one construct of the hand-work table."]
+    # A Blueprint in a cycle carries its cycle's name: it is ported together with the other members, in one item (TOOL-89).
+    names = [e["name"] + (f" ({e['cycle']})" if e.get("cycle") else "") for e in portable]
     shown = ", ".join(names[:cap]) + (f" ... and {len(names) - cap} more" if len(names) > cap else "")
-    return [f"{len(names)} Blueprint(s), in port order: {shown}"]
+    lines = [f"{len(names)} Blueprint(s), in port order: {shown}"]
+    if any(e.get("cycle") for e in portable):
+        lines += ["", "A name marked (C1), (C2)... is in a cycle of Blueprints that refer to each other (see the port order): port the members "
+                  "of a cycle together, in one item. A Blueprint Interface whose functions take or return a Blueprint of the same cycle "
+                  "is swapped after that Blueprint is reparented."]
+    return lines
 
 
 def markdown_lines(report):
@@ -674,10 +752,12 @@ def markdown_lines(report):
              f"mounted at `{settings['mount']}`, saved by UE {settings['engine']}.", "",
              "## Summary", "",
              f"- {s['blueprints']} Blueprints, {s['structs']} structs, {s['enums']} enums.",
-             f"- {s['without_hand_work']} of the Blueprints need no hand work: the kit's tools can port them ({s['with_checked_only']} of them contain constructs the tools handle and check in the dry run). "
+             f"- In {s['without_hand_work']} of the Blueprints the scan found no hand work ({s['with_checked_only']} of them contain constructs the tools handle and check in the dry run). "
              f"{s['with_hand_work']} contain at least one construct that stays hand work.",
+             "- The scan can't see Level Blueprints, local variables, functions called by name, Select and Make Array nodes and split struct pins: "
+             "these can add hand work. The C++ itself is always yours to write.",
              f"- {s['cycles']} cycle(s) of Blueprints that refer to each other; {s['unreadable']} file(s) BlueprintDump could not read.", "",
-             "## Can be ported with the kit alone", ""]
+             "## No hand work found", ""]
     lines += portable_lines(report)
     lines += ["", "## Handled by the kit, checked in the dry run", "",
               "| Construct | Blueprints | Occurrences | What the kit does, and what stays by hand |", "|---|---|---|---|"]

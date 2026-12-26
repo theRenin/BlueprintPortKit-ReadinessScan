@@ -14,7 +14,7 @@ using UAssetAPI.PropertyTypes.Structs;
 using UAssetAPI.UnrealTypes;
 
 const string Usage =
-    "usage: BlueprintDump [--engine 5.6|5.7|5.8] [--list] [--defaults] [--json|--raw] [--function <Name>]... <path-to-uasset> [more paths...]\n" +
+    "usage: BlueprintDump [--engine 5.6|5.7|5.8|5.9] [--list] [--defaults] [--json|--raw] [--function <Name>]... <path-to-uasset> [more paths...]\n" +
     "  --engine     engine version that saved the assets (default 5.6, or the BLUEPRINTDUMP_ENGINE environment variable)\n" +
     "  (default)    functions as compact pseudocode, one statement per line\n" +
     "  --list       index only: class, parent, interfaces, variables, components, functions with signatures (no bytecode)\n" +
@@ -56,11 +56,13 @@ EngineVersion? engineVersion = engineText switch
     "5.6" => EngineVersion.VER_UE5_6,
     "5.7" => EngineVersion.VER_UE5_7,
     "5.8" => EngineVersion.VER_UE5_8,
+    // 5.9 writes the same package and object versions as 5.8 (1018 / 522).
+    "5.9" => EngineVersion.VER_UE5_8,
     _ => null,
 };
 if (engineVersion == null)
 {
-    Console.Error.WriteLine($"unknown engine version '{engineText}' (use 5.6, 5.7 or 5.8)");
+    Console.Error.WriteLine($"unknown engine version '{engineText}' (use 5.6, 5.7, 5.8 or 5.9)");
     return 1;
 }
 var loadEngineVersion = engineVersion.Value;

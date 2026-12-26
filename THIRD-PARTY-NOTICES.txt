@@ -3,7 +3,7 @@ BlueprintPortKit - third-party notices
 The BlueprintPortKit plugin (the Source folder) contains no third-party code. It uses the engine modules of the Unreal Engine
 version it is built against, under that engine's own license.
 
-The BlueprintDump tool (the Agent/BlueprintDump folder of the kit, a Windows build of a small .NET program) ships with these libraries.
+The BlueprintDump tool (the Content/Python/BlueprintPortKitAgent/BlueprintDump folder of the kit, a Windows build of a small .NET program) ships with these libraries.
 Each is used under the license named below, as-is and unchanged.
 
   1. UAssetAPI, a build of the master branch, commit 3228c1e (31 Aug 2026), MIT License - https://github.com/atenfyr/UAssetAPI
